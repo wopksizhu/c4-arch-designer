@@ -1,11 +1,11 @@
 import type { Element } from '../types';
 
-// 基础尺寸
-export const NODE_W = 200;
-export const NODE_H = 100;
-export const PAD = 50; // 边界框四边统一留白（对称）
-export const CHILD_MIN_X = 50; // 子元素距父框左侧的最小内缩（= PAD，左=右 对称）
-export const CHILD_MIN_Y = 58; // 子元素距父框顶部的最小内缩（越过 header，上≈下）
+// 基础尺寸（与 index.css 里 .c4-neon 的实际宽度 230px 对齐，否则布局按 200 算、画出来 230，必然挤压重叠）
+export const NODE_W = 230;
+export const NODE_H = 78; // .c4-neon 实测高度约 74px，留一点余量
+export const PAD = 36; // 边界框留白（子元素左侧/顶部已有内缩，右/下补一个 PAD 即可）
+export const CHILD_MIN_X = 36; // 子元素距父框左侧的最小内缩（= PAD，左=右 对称）
+export const CHILD_MIN_Y = 54; // 子元素距父框顶部的最小内缩（越过 header）
 
 type Size = { w: number; h: number };
 
@@ -42,7 +42,8 @@ export function computeExtent(
     maxW = Math.max(maxW, rx + ce.w);
     maxH = Math.max(maxH, ry + ce.h);
   });
-  const r = { w: maxW + PAD * 2, h: maxH + PAD * 2 };
+  // 子元素坐标已含左/上内缩，右/下只补一个 PAD（旧版补双倍，父框右下多出一大片空白）
+  const r = { w: maxW + PAD, h: maxH + PAD };
   memo.set(e.id, r);
   return r;
 }
@@ -160,10 +161,11 @@ export function gridChildPositions(
   kids: Element[],
 ): Map<number, { x: number; y: number }> {
   const n = kids.length;
-  const cols = Math.max(1, Math.ceil(Math.sqrt(n)));
+  // 偏宽的网格（屏幕是宽的）：列数按 sqrt(n*1.7) 取，8 个子元素排 4x2 而不是 3x3
+  const cols = Math.max(1, Math.ceil(Math.sqrt(n * 1.7)));
   const colW = NODE_W;
   const rowH = NODE_H;
-  const gap = 18;
+  const gap = 30;
   // 父框左上角对齐 content：左右 PAD，顶部让出 header(CHILD_MIN_Y-一点)
   const startX = parent.posX + PAD;
   const startY = parent.posY + CHILD_MIN_Y - 8;

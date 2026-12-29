@@ -457,11 +457,20 @@ export default function C4Canvas({
     const tid = el ? Number(el.getAttribute('data-id') || el.getAttribute('data-nodeid')) : null;
     setConn((c) => (c ? { ...c, cx: e.clientX, cy: e.clientY, targetId: tid } : c));
   }, []);
+  const onConnKey = useCallback((e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return;
+    window.removeEventListener('pointermove', onConnMove);
+    window.removeEventListener('pointerup', onConnUp);
+    window.removeEventListener('pointercancel', onConnUp);
+    window.removeEventListener('keydown', onConnKey);
+    setConn(null); // Esc 取消这次连线
+  }, [onConnMove]);
   const onConnUp = useCallback((e: PointerEvent) => {
     const c = connRef.current;
     window.removeEventListener('pointermove', onConnMove);
     window.removeEventListener('pointerup', onConnUp);
     window.removeEventListener('pointercancel', onConnUp);
+    window.removeEventListener('keydown', onConnKey);
     if (!c) return;
     const moved = Math.hypot(e.clientX - c.sx, e.clientY - c.sy) > 6;
     if (!moved) {
@@ -478,8 +487,21 @@ export default function C4Canvas({
     window.addEventListener('pointermove', onConnMove);
     window.addEventListener('pointerup', onConnUp);
     window.addEventListener('pointercancel', onConnUp);
-  }, [onConnMove, onConnUp]);
+    window.addEventListener('keydown', onConnKey);
+  }, [onConnMove, onConnUp, onConnKey]);
   useEffect(() => { connRef.current = conn; }, [conn]);
+  // 连线拖拽时高亮当前目标框，松手前就知道会连到谁
+  useEffect(() => {
+    const tid = conn?.targetId;
+    if (tid == null || tid === conn?.sourceId) return;
+    const el = document.querySelector(`.react-flow__node[data-id="${tid}"]`) as HTMLElement | null;
+    if (!el) return;
+    const prev = el.style.outline;
+    el.style.outline = '2px solid #16a34a';
+    el.style.outlineOffset = '3px';
+    el.style.borderRadius = '24px';
+    return () => { el.style.outline = prev; el.style.outlineOffset = ''; };
+  }, [conn?.targetId, conn?.sourceId]);
   connectStartHandler = startConn; // 暴露给节点主体热区
   const [menu, setMenu] = useState<{ x: number; y: number; nodeId: string | null } | null>(null);
   const [hoverEdgeId, setHoverEdgeId] = useState<string | null>(null);
@@ -494,7 +516,7 @@ export default function C4Canvas({
       const el = document.querySelector('.react-flow') as HTMLElement | null;
       const w = el?.clientWidth || 1200;
       const h = el?.clientHeight || 800;
-      rf.setViewport(getViewportForBounds(bounds, w, h, 0.2, 1.3, 0.3));
+      rf.setViewport(getViewportForBounds(bounds, w, h, 0.15, 1.15, 0.12));
     }, 250);
     return () => clearTimeout(t);
   }, [focusRequest]);
@@ -563,17 +585,19 @@ export default function C4Canvas({
     groups.forEach((list) => { const c = list.length; list.forEach((id, i) => of.set(id, { index: i, count: c })); });
     return of;
   }, [edgeDrafts]);
-  // 为每条边在其源/目标节点边界上求独立「锚点」（出/入口），多条线错开比例散开
+  // 为每条边在其源/目标节点边界上求独立「锚点」（出/入口）。
+  // 旧版单条边一律钉在边正中（frac=0.5），一个框同侧接四五条线全挤在一个点上；
+  // 现在先定边，再把同一框同一侧的锚点按对方位置排序、在边上均匀排开。
   const anchors = useMemo(() => {
     const m = new Map<number, { sources: Array<{ id: string; side: Position; frac: number }>; targets: Array<{ id: string; side: Position; frac: number }> }>();
     const ensure = (nid: number) => { if (!m.has(nid)) m.set(nid, { sources: [], targets: [] }); return m.get(nid)!; };
+    type Pending = { nodeId: number; kind: 'sources' | 'targets'; id: string; side: Position; sortKey: number; fanIndex: number; fanCount: number };
+    const pending: Pending[] = [];
     edgeDrafts.forEach((d) => {
       const s = elMap.get(d.sourceId);
       const t = elMap.get(d.targetId);
       if (!s || !t) return;
       const f = pairFan.get(d.id) || { index: 0, count: 1 };
-      // 有向组内均匀错开：同向并行/双向各方向内部等距铺开，线多也不重叠
-      const frac = f.count > 1 ? 0.16 + (f.index / (f.count - 1)) * 0.68 : 0.5;
       let srcSide: Position;
       let tgtSide: Position;
       if (d.arc) {
@@ -583,12 +607,28 @@ export default function C4Canvas({
         srcSide = horizontal ? Position.Bottom : Position.Left;
         tgtSide = srcSide;
       } else {
-        const se = computeExit(s.posX, s.posY, t.posX, t.posY, undefined);
-        const te = computeExit(t.posX, t.posY, s.posX, s.posY, undefined);
-        srcSide = se.side; tgtSide = te.side;
+        srcSide = computeExit(s.posX, s.posY, t.posX, t.posY, undefined).side;
+        tgtSide = computeExit(t.posX, t.posY, s.posX, s.posY, undefined).side;
       }
-      ensure(d.sourceId).sources.push({ id: `s-${d.id}`, side: srcSide, frac });
-      ensure(d.targetId).targets.push({ id: `t-${d.id}`, side: tgtSide, frac });
+      // sortKey：对方沿这条边的方向坐标，对方越靠上/靠左，锚点越靠上/靠左，线不交叉打结
+      const cross = (side: Position, other: { posX: number; posY: number }) =>
+        side === Position.Left || side === Position.Right ? other.posY : other.posX;
+      pending.push({ nodeId: d.sourceId, kind: 'sources', id: `s-${d.id}`, side: srcSide, sortKey: cross(srcSide, t), fanIndex: f.index, fanCount: f.count });
+      pending.push({ nodeId: d.targetId, kind: 'targets', id: `t-${d.id}`, side: tgtSide, sortKey: cross(tgtSide, s), fanIndex: f.index, fanCount: f.count });
+    });
+    const groups = new Map<string, Pending[]>();
+    pending.forEach((p) => {
+      const k = `${p.nodeId}|${p.kind}|${p.side}`;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k)!.push(p);
+    });
+    groups.forEach((list) => {
+      list.sort((a, b) => a.sortKey - b.sortKey || a.fanIndex - b.fanIndex);
+      list.forEach((p, i) => {
+        // 同侧只有一条时居中；多条时在 0.18~0.82 之间均匀排开
+        const frac = list.length > 1 ? 0.18 + (i / (list.length - 1)) * 0.64 : 0.5;
+        ensure(p.nodeId)[p.kind].push({ id: p.id, side: p.side, frac });
+      });
     });
     return m;
   }, [edgeDrafts, elMap, pairFan]);
@@ -622,7 +662,7 @@ export default function C4Canvas({
       const baseColor = d.missing ? '#dc2626' : linked ? '#2563eb' : protoColor || '#94a3b8';
       const asyncEdge = isAsync(d.label, d.protocol);
       const f = pairFan.get(d.id) || { index: 0, count: 1 };
-      const curvature = d.arc ? 0.25 : f.count > 1 ? 0.2 : 0.18;
+      const curvature = d.arc ? 0.22 : f.count > 1 ? 0.14 + f.index * 0.05 : 0.1;
       return {
         id: d.id,
         source: String(d.sourceId),

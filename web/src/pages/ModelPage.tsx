@@ -112,20 +112,31 @@ export default function ModelPage() {
     reload();
   }, [reload]);
 
-  // 自动布局：分层(Sugiyama)算法，按连线关系排层、层内重心排序减少交叉，处理父子包含
+  // 自动布局：分层算法，按连线关系排层、层内重心排序减少交叉，处理父子包含。
+  // 布局完把整图适配进视口（旧版不适配，展开态布局后内容常跑到屏幕外）；
+  // 撤销快照用布局结果直接算，不读还没更新的 state。
   const applyLayout = async (dir?: 'down' | 'right', exp?: Set<number>) => {
     const d = dir ?? layoutDir;
     const e = exp ?? expanded;
+    const visible = visibleIdsFor(e);
     const before = snapPos();
-    const pos = graphLayout(elements, relationships, visibleIdsFor(e), e, d);
+    const pos = graphLayout(elements, relationships, visible, e, d);
     if (pos.size === 0) return;
-    await Promise.all([...pos.entries()].map(([id, p]) => api.updateElement(id, { posX: p.x, posY: p.y })));
-    setElements((prev) => prev.map((e) => (pos.has(e.id) ? { ...e, posX: pos.get(e.id)!.x, posY: pos.get(e.id)!.y } : e)));
-    const after = snapPos();
-    if (JSON.stringify(before) !== JSON.stringify(after)) {
+    const changed = [...pos.entries()].filter(([id, p]) => {
+      const el = elements.find((x) => x.id === id);
+      return el && (Math.abs(el.posX - p.x) > 0.5 || Math.abs(el.posY - p.y) > 0.5);
+    });
+    // 先更新画布并适配视口，再慢慢落库（逐个存位置要一两秒，不该让用户等着看图跳）
+    setElements((prev) => prev.map((el) => (pos.has(el.id) ? { ...el, posX: pos.get(el.id)!.x, posY: pos.get(el.id)!.y } : el)));
+    const after = elements.map((el) => {
+      const p = pos.get(el.id);
+      return { id: el.id, posX: p ? p.x : el.posX, posY: p ? p.y : el.posY };
+    });
+    if (changed.length) {
       pushHistory({ undo: () => restorePos(before), redo: () => restorePos(after) });
     }
-    reload();
+    setTimeout(() => focusCanvas([...visible]), 350);
+    await Promise.all(changed.map(([id, p]) => api.updateElement(id, { posX: p.x, posY: p.y })));
   };
 
   // 可见元素 = 根元素 + 所有“展开”父级的后代（递归）
@@ -165,10 +176,19 @@ export default function ModelPage() {
     if (willExpand) {
       const children = elements.filter((e) => e.parentId === id);
       focusCanvas([id, ...children.map((e) => e.id)]);
-      // 把父框内子元素排成居中网格（落库：一次性、可拖可撤销）
-      if (children.length) {
+      // 只有子元素还没排过（全挤在一点/大面积重叠）时才排网格；
+      // 已经摆好的位置展开时原样保留，不再每次展开都把手动排版冲掉
+      if (children.length > 1) {
+        let overlaps = 0;
+        for (let i = 0; i < children.length; i++) {
+          for (let j = i + 1; j < children.length; j++) {
+            const a = children[i];
+            const b = children[j];
+            if (Math.abs(a.posX - b.posX) < 120 && Math.abs(a.posY - b.posY) < 60) overlaps++;
+          }
+        }
         const parent = elements.find((e) => e.id === id);
-        if (parent) void gridChildren(parent, children);
+        if (parent && overlaps >= Math.ceil(children.length / 2)) void gridChildren(parent, children);
       }
     }
   };
@@ -446,7 +466,7 @@ export default function ModelPage() {
   const [showLegend, setShowLegend] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [clipboard, setClipboard] = useState<CopyBundle | null>(null);
-  const [layoutDir, setLayoutDir] = useState<'down' | 'right'>('down');
+  const [layoutDir, setLayoutDir] = useState<'down' | 'right'>('right'); // C4 图默认左右读：人/外部在两侧，系统在中间
   const [showValidation, setShowValidation] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [showUntraced, setShowUntraced] = useState(false);
@@ -564,7 +584,7 @@ export default function ModelPage() {
               <Link to="/" className="muted" style={{ textDecoration: 'none' }}>← 返回</Link>
               <strong>{project?.name || '…'}</strong>
               <div className="grow" />
-              <span className="muted" style={{ fontSize: 12 }}>点元素上「展开」可查看内部，右键可添加/删除</span>
+              <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>抓图标移动 · 抓框体连线 · 展开看内部</span>
               <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
                 <input
                   value={searchTerm}
@@ -594,7 +614,7 @@ export default function ModelPage() {
                     <div className="menu-title">页面</div>
                     <div className="menu-item" onClick={() => { setExpanded(new Set(elements.filter((e) => hasChildren(e.id)).map((e) => e.id))); setShowMore(false); }}>全部展开</div>
                     <div className="menu-item" onClick={() => { setExpanded(new Set()); setShowMore(false); }}>全部收起</div>
-                    <div className="menu-item" onClick={() => { const nd = layoutDir === 'down' ? 'right' : 'down'; setLayoutDir(nd); applyLayout(nd); setShowMore(false); }}>{layoutDir === 'down' ? '⇩ 上下布局' : '⇨ 左右布局'}</div>
+                    <div className="menu-item" onClick={() => { const nd = layoutDir === 'down' ? 'right' : 'down'; setLayoutDir(nd); applyLayout(nd); setShowMore(false); }}>{layoutDir === 'right' ? '⇩ 改上下布局' : '⇨ 改左右布局'}</div>
                     <div className="menu-sep" />
                     <div className="menu-title">视图</div>
                     <select value={currentViewId ?? ''} onChange={(e) => { const id = Number(e.target.value); if (id) switchView(id); setShowMore(false); }} style={{ width: '100%', fontSize: 12, padding: '4px 6px' }}>
